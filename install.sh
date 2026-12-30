@@ -4,8 +4,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Thominho/monitor-rgb/main/install.sh | bash
 #
-# Puts the latest signed release into ~/.local/bin (or $PREFIX/bin) and turns on automatic updates.
-# No sudo. Set AUTOUPDATE=0 to leave automatic updates off.
+# Puts the latest signed release into ~/.local/bin (or $PREFIX/bin), turns on automatic updates
+# and has the monitor settings restored after every login.
+# No sudo. Set AUTOUPDATE=0 or AUTORESTORE=0 to leave either of them off.
 set -euo pipefail
 
 URL="https://github.com/Thominho/monitor-rgb/releases/latest/download/monitor-rgb.zip"
@@ -30,6 +31,7 @@ mkdir -p "$BIN"
 install -m 0755 "$tmp/monitor-rgb" "$BIN/monitor-rgb"
 echo "✓ $BIN/monitor-rgb $("$BIN/monitor-rgb" version)"
 [[ "${AUTOUPDATE:-1}" == "0" ]] || "$BIN/monitor-rgb" autoupdate on
+[[ "${AUTORESTORE:-1}" == "0" ]] || "$BIN/monitor-rgb" autorestore on
 
 case ":$PATH:" in
   *":$BIN:"*) ;;
