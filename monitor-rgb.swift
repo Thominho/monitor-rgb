@@ -12,7 +12,7 @@ import CoreGraphics
 import Foundation
 import Security
 
-let version = "1.0.0"
+let version = "1.1.0"
 let repo = "Thominho/monitor-rgb"
 let identifier = "io.github.thominho.monitor-rgb"
 let teamID = "8782UU52UX"
@@ -169,23 +169,44 @@ struct Monitor {
     }
 }
 
-// MARK: - Original settings, for undo
+// MARK: - Saved settings, by monitor
 
-let stateFile = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/monitor-rgb/original.json")
+/// What the user turned on, so that it can be turned on again after login.
+struct Wanted: Equatable, Codable { var text = false, color = false }
 
-func loadOriginals() -> [String: Original] {
-    (try? JSONDecoder().decode([String: Original].self, from: Data(contentsOf: stateFile))) ?? [:]
+struct Saved<Value: Codable> {
+    let file: URL
+    init(_ name: String) {
+        file = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/monitor-rgb/\(name).json")
+    }
+
+    func load() -> [String: Value] {
+        (try? JSONDecoder().decode([String: Value].self, from: Data(contentsOf: file))) ?? [:]
+    }
+
+    func save(_ values: [String: Value]) {
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(values).write(to: file, options: .atomic)
+        } catch {
+            fail(t("nejde uložit nastavení", "cannot save the settings") + ": \(error.localizedDescription)")
+        }
+    }
 }
 
-func save(_ originals: [String: Original]) {
-    do {
-        try FileManager.default.createDirectory(at: stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(originals).write(to: stateFile, options: .atomic)
-    } catch {
-        fail(t("nejde uložit původní nastavení, nic neměním", "cannot save the original settings, nothing was changed")
-             + ": \(error.localizedDescription)")
-    }
+let savedOriginals = Saved<Original>("original")   // for undo
+let savedWanted = Saved<Wanted>("wanted")          // for restore
+
+/// Only one process changes the monitor at a time, so that restore cannot overwrite an undo run at the same moment.
+/// The lock ends with the process at the latest.
+func locked(_ change: () -> Void) {
+    let folder = savedWanted.file.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let lock = open(folder.appendingPathComponent("lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    flock(lock, LOCK_EX)
+    change()
+    close(lock)
 }
 
 // MARK: - Commands
@@ -208,46 +229,77 @@ func status() {
     }
 }
 
-/// Smooth text first: changing the mode can reset the colors.
+/// Turns on what is wanted and is not on yet. Smooth text goes first: changing the mode can reset the colors.
+func turnOn(_ wanted: Wanted, on monitor: Monitor) -> Bool {
+    guard let before = monitor.mode else {
+        print("  " + t("nejde přečíst nastavení, přeskakuju", "cannot read its settings, skipping")); return false
+    }
+    var ok = true
+    if wanted.text && before.density < 2 {
+        var smooth = before
+        smooth.density = 2
+        if monitor.index(of: smooth) == nil {
+            print("  " + t("hladké písmo macOS pro tohle rozlišení nenabízí", "macOS has no smooth text mode for this resolution"))
+        } else if !monitor.set(smooth) {
+            _ = monitor.set(before)
+            print("  " + t("hladké písmo se nezapnulo, vrátil jsem původní režim", "smooth text did not turn on, went back to the previous mode"))
+            ok = false
+        }
+    }
+    if wanted.color {
+        if let best = monitor.links.all.filter(\.isBest).max(by: { $0.bits < $1.bits }) {
+            if !monitor.set(best) { print("  " + t("barvy se nepřepnuly", "the colors did not switch")); ok = false }
+        } else {
+            print("  " + t("RGB s plným rozsahem macOS pro tenhle monitor nenabízí", "macOS does not offer full-range RGB for this monitor"))
+        }
+    }
+    return ok
+}
+
 func apply(text: Bool, color: Bool) {
     var ok = true
     for monitor in monitors() {
         print(monitor.name)
-        guard let before = monitor.mode else {
-            print("  " + t("nejde přečíst nastavení, přeskakuju", "cannot read its settings, skipping")); ok = false; continue
+        var originals = savedOriginals.load(), all = savedWanted.load()
+        if originals[monitor.uuid] == nil, let mode = monitor.mode {
+            originals[monitor.uuid] = Original(mode: mode, link: monitor.links.current)
+            savedOriginals.save(originals)
         }
-        var originals = loadOriginals()
-        if originals[monitor.uuid] == nil {
-            originals[monitor.uuid] = Original(mode: before, link: monitor.links.current)
-            save(originals)
-        }
-        if text && before.density < 2 {
-            var smooth = before
-            smooth.density = 2
-            if monitor.index(of: smooth) == nil {
-                print("  " + t("hladké písmo macOS pro tohle rozlišení nenabízí", "macOS has no smooth text mode for this resolution"))
-            } else if !monitor.set(smooth) {
-                _ = monitor.set(before)
-                print("  " + t("hladké písmo se nezapnulo, vrátil jsem původní režim", "smooth text did not turn on, went back to the previous mode"))
-                ok = false
-            }
-        }
-        if color {
-            if let best = monitor.links.all.filter(\.isBest).max(by: { $0.bits < $1.bits }) {
-                if !monitor.set(best) { print("  " + t("barvy se nepřepnuly", "the colors did not switch")); ok = false }
-            } else {
-                print("  " + t("RGB s plným rozsahem macOS pro tenhle monitor nenabízí", "macOS does not offer full-range RGB for this monitor"))
-            }
-        }
+        ok = turnOn(Wanted(text: text, color: color), on: monitor) && ok
+        let before = all[monitor.uuid] ?? Wanted()
+        all[monitor.uuid] = Wanted(text: text || before.text, color: color || before.color)
+        savedWanted.save(all)
         show(monitor)
     }
     exit(ok ? 0 : 1)
 }
 
+/// Runs after login. Right after it the monitor may still be waking up, or macOS may still be setting it up,
+/// so this ends only when everything was in place twice in a row, or after a minute.
+func restore() {
+    var inPlace = 0, attempts = 0
+    for _ in 0..<30 where inPlace < 2 && attempts < 3 {
+        sleep(2)
+        locked {
+            let all = savedWanted.load()   // every time, the user may have run undo in the meantime
+            if all.isEmpty { exit(0) }
+            func state(_ monitors: [Monitor]) -> [String] { monitors.map { "\($0.mode as Any) \($0.links.current as Any)" } }
+            let found = Monitor.external.filter { all[$0.uuid] != nil }
+            let before = state(found)
+            for monitor in found where !turnOn(all[monitor.uuid]!, on: monitor) { attempts += 1 }
+            inPlace = !found.isEmpty && before == state(found) ? inPlace + 1 : 0
+        }
+    }
+    exit(attempts < 3 ? 0 : 1)
+}
+
 func undo() {
-    var originals = loadOriginals()
+    var originals = savedOriginals.load(), all = savedWanted.load()
     var ok = true
-    for monitor in monitors() {
+    let found = monitors()
+    for monitor in found { all[monitor.uuid] = nil }
+    savedWanted.save(all)
+    for monitor in found {
         print(monitor.name)
         guard let original = originals[monitor.uuid] else {
             print("  " + t("není co vracet", "nothing to undo")); continue
@@ -259,7 +311,7 @@ func undo() {
         }
         show(monitor)
     }
-    save(originals)
+    savedOriginals.save(originals)
     exit(ok ? 0 : 1)
 }
 
@@ -336,27 +388,39 @@ func update() {
     print(t("Aktualizováno: \(version) → \(latest)", "Updated: \(version) → \(latest)"))
 }
 
-func autoUpdate(_ on: Bool) {
-    let agent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(identifier).plist")
+// MARK: - Jobs started by macOS
+
+/// Both jobs start, do their thing and quit. Nothing stays running.
+func job(_ label: String, _ on: Bool, _ settings: [String: Any]) {
+    let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
     let domain = "gui/\(getuid())"
-    _ = run("/bin/launchctl", ["bootout", "\(domain)/\(identifier)"])
-    guard on else {
-        try? FileManager.default.removeItem(at: agent)
-        print(t("Automatické aktualizace jsou vypnuté.", "Automatic updates are off.")); return
+    guard !on || isGenuine(executable) else {
+        fail(t("tohle umí jen nainstalovaná verze, ne skript", "only the installed version can do this, not the script"))
     }
-    guard isGenuine(executable) else {
-        fail(t("aktualizovat jde jen nainstalovanou verzi, ne skript", "only the installed version can update itself, not the script"))
-    }
-    let job: [String: Any] = ["Label": identifier, "ProgramArguments": [executable.path, "update"],
-                              "StartInterval": 86_400, "RunAtLoad": true, "ProcessType": "Background"]
+    _ = run("/bin/launchctl", ["bootout", "\(domain)/\(label)"])
+    // A job that is just running takes a moment to stop, and until then macOS refuses to start it again.
+    for _ in 0..<40 where run("/bin/launchctl", ["print", "\(domain)/\(label)"]).status == 0 { usleep(250_000) }
+    guard on else { try? FileManager.default.removeItem(at: file); return }
+    let all = settings.merging(["Label": label, "RunAtLoad": true]) { $1 }
     do {
-        try FileManager.default.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: agent, options: .atomic)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: all, format: .xml, options: 0).write(to: file, options: .atomic)
     } catch { fail(error.localizedDescription) }
-    guard run("/bin/launchctl", ["bootstrap", domain, agent.path]).status == 0 else {
+    guard run("/bin/launchctl", ["bootstrap", domain, file.path]).status == 0 else {
         fail(t("macOS úlohu nespustil", "macOS did not start the job"))
     }
-    print(t("Automatické aktualizace jsou zapnuté, kontrola proběhne jednou denně.", "Automatic updates are on, checked once a day."))
+}
+
+func autoUpdate(_ on: Bool) {
+    job(identifier, on, ["ProgramArguments": [executable.path, "update"], "StartInterval": 86_400, "ProcessType": "Background"])
+    print(on ? t("Automatické aktualizace jsou zapnuté, kontrola proběhne jednou denně.", "Automatic updates are on, checked once a day.")
+             : t("Automatické aktualizace jsou vypnuté.", "Automatic updates are off."))
+}
+
+func autoRestore(_ on: Bool) {
+    job(identifier + ".restore", on, ["ProgramArguments": [executable.path, "restore"]])
+    print(on ? t("Po přihlášení se nastavení monitoru obnoví samo.", "The monitor settings will be restored after every login.")
+             : t("Po přihlášení se nic obnovovat nebude.", "Nothing will be restored after login."))
 }
 
 // MARK: - Main
@@ -371,6 +435,7 @@ monitor-rgb \(version) – plné barvy a hladké písmo na externím monitoru
   monitor-rgb zpet              vrátí nastavení, které bylo před prvním spuštěním
   monitor-rgb aktualizuj        stáhne novou verzi
   monitor-rgb autoupdate on     aktualizuje se samo jednou denně (vypnutí: off)
+  monitor-rgb autorestore on    po přihlášení obnoví, co bylo zapnuté (vypnutí: off)
 """, """
 monitor-rgb \(version) – full colors and smooth text on external monitors
 
@@ -381,18 +446,22 @@ monitor-rgb \(version) – full colors and smooth text on external monitors
   monitor-rgb undo              brings back the settings from before the first run
   monitor-rgb update            downloads a new version
   monitor-rgb autoupdate on     updates itself once a day (off to stop)
+  monitor-rgb autorestore on    after login, restores what was turned on (off to stop)
 """)
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 switch (arguments.first ?? "", arguments.dropFirst().first) {
-case ("", nil): apply(text: true, color: true)
-case ("color", nil), ("barvy", nil), ("rgb", nil): apply(text: false, color: true)
-case ("text", nil), ("pismo", nil): apply(text: true, color: false)
+case ("", nil): locked { apply(text: true, color: true) }
+case ("color", nil), ("barvy", nil), ("rgb", nil): locked { apply(text: false, color: true) }
+case ("text", nil), ("pismo", nil): locked { apply(text: true, color: false) }
 case ("status", nil), ("stav", nil): status()
-case ("undo", nil), ("zpet", nil): undo()
+case ("undo", nil), ("zpet", nil): locked { undo() }
 case ("update", nil), ("aktualizuj", nil): update()
 case ("autoupdate", "on"): autoUpdate(true)
 case ("autoupdate", "off"): autoUpdate(false)
+case ("autorestore", "on"): autoRestore(true)
+case ("autorestore", "off"): autoRestore(false)
+case ("restore", nil): restore()
 case ("version", nil), ("--version", nil): print(version)
 case ("help", nil), ("--help", nil), ("-h", nil): print(help)
 default: fail(t("neznámý příkaz, nápovědu ukáže: monitor-rgb help", "unknown command, for help run: monitor-rgb help"))
